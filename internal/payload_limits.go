@@ -33,6 +33,9 @@ type PayloadLimitOptions struct {
 type payloadLimitCheckKey struct{}
 type memoLimitCheckKey struct{}
 
+// markerDetailsSizeKey holds the running size (*atomic.Int64) of a marker's Details.
+type markerDetailsSizeKey struct{}
+
 func withPayloadLimitChecks(ctx context.Context, checks limitCheck) context.Context {
 	return context.WithValue(ctx, payloadLimitCheckKey{}, checks)
 }
@@ -152,6 +155,21 @@ func (v *payloadLimitsVisitorImpl) Visit(ctx *proxy.VisitPayloadsContext, payloa
 			m.CompletedType = enumspb.QUERY_RESULT_TYPE_FAILED
 		}
 		return payloads, nil
+	case *commandpb.RecordMarkerCommandAttributes:
+		// Each Details entry is visited on its own, possibly concurrently, but the server
+		// limits their total.
+		if detailsSize, ok := ctx.Context.Value(markerDetailsSizeKey{}).(*atomic.Int64); ok {
+			total := detailsSize.Add(size)
+			checks := limitCheckError
+			if total-size <= v.warningLimits.payloadSize {
+				// Warn only for the entry that crosses the limit.
+				checks = limitCheckAll
+			}
+			if err := v.checkPayloadSize(total, checks); err != nil {
+				return nil, err
+			}
+			return payloads, nil
+		}
 	}
 
 	err := v.checkPayloadSize(size, getPayloadLimitChecks(ctx.Context))
@@ -166,12 +184,14 @@ func (v *payloadLimitsVisitorImpl) Visit(ctx *proxy.VisitPayloadsContext, payloa
 func (v *payloadLimitsVisitorImpl) ContextHook(ctx context.Context, msg proto.Message) (context.Context, error) {
 	switch msg := msg.(type) {
 	// RecordMarkerCommandAttributes.Details is a map[string]Payloads
-	// Server has specialized size checking for map[string]Payloads for this field.
+	// Server has specialized size checking for map[string]Payloads for this field, which includes the keys.
+	// The size check runs in Visit, after external storage has had a chance to offload the details.
 	case *commandpb.RecordMarkerCommandAttributes:
-		err := v.checkPayloadSize(v.getPayloadsMapSize(msg.Details), limitCheckAll)
-		if err != nil {
-			return nil, err
+		detailsSize := new(atomic.Int64)
+		for key := range msg.GetDetails() {
+			detailsSize.Add(int64(len(key)))
 		}
+		ctx = context.WithValue(ctx, markerDetailsSizeKey{}, detailsSize)
 		ctx = withPayloadLimitChecks(ctx, limitCheckNone)
 	// UpsertWorkflowSearchAttributesCommandAttributes.SearchAttributes is a map[string]Payload
 	// Server has specialized size checking for map[string]Payload (that are not Memo fields).
@@ -299,15 +319,6 @@ func (v *payloadLimitsVisitorImpl) getPayloadMapSize(fields map[string]*commonpb
 		result += int64(len(v.GetData()))
 	}
 	return result
-}
-
-func (v *payloadLimitsVisitorImpl) getPayloadsMapSize(data map[string]*commonpb.Payloads) int64 {
-	size := int64(0)
-	for key, payloads := range data {
-		size += int64(len(key))
-		size += int64(payloads.Size())
-	}
-	return size
 }
 
 func (v *payloadLimitsVisitorImpl) setErrorLimits(errorLimits *payloadLimits) {

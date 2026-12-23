@@ -267,6 +267,29 @@ func TestPayloadLimitsVisitorSpecializations(t *testing.T) {
 		require.Empty(t, logger.Lines())
 	})
 
+	t.Run("RecordMarkerCommandAttributes limits the total of all Details entries", func(t *testing.T) {
+		msg := &commandpb.RecordMarkerCommandAttributes{
+			Details: map[string]*commonpb.Payloads{
+				"a": {Payloads: []*commonpb.Payload{makeTestPayload(200)}},
+				"b": {Payloads: []*commonpb.Payload{makeTestPayload(200)}},
+			},
+		}
+		entrySize := int64(msg.Details["a"].Size()) + 1
+		for _, concurrency := range []int{0, 2} {
+			logger := ilog.NewMemoryLogger()
+			visitor, setErrorLimits := newPayloadLimitsVisitor(payloadLimits{payloadSize: entrySize / 2}, logger)
+
+			setErrorLimits(&payloadLimits{payloadSize: 2 * entrySize})
+			require.NoError(t, visitProtoPayloads(t.Context(), visitor, msg, concurrency))
+			require.Len(t, logger.Lines(), 1, "one warning per marker")
+
+			setErrorLimits(&payloadLimits{payloadSize: 2*entrySize - 1})
+			var pse payloadSizeError
+			require.ErrorAs(t, visitProtoPayloads(t.Context(), visitor, msg, concurrency), &pse)
+			require.Equal(t, 2*entrySize, pse.size)
+		}
+	})
+
 	t.Run("UpsertWorkflowSearchAttributesCommandAttributes error when IndexedFields exceed error limit", func(t *testing.T) {
 		visitor, setErrorLimits := newPayloadLimitsVisitor(payloadLimits{payloadSize: 10000}, nil)
 		setErrorLimits(&payloadLimits{payloadSize: 10})
@@ -574,6 +597,34 @@ func newTestOutboundVisitor(t *testing.T, storage extstore.ExternalStorage, erro
 // the *querypb.WorkflowQueryResult and
 // *workflowservice.RespondQueryTaskCompletedRequest cases in ContextHook and the
 // ctx.Parent switch in Visit.
+func TestPayloadLimitsVisitorMarkerExternalStorage(t *testing.T) {
+	const errorLimit = int64(500)
+	newMarker := func() *commandpb.RecordMarkerCommandAttributes {
+		return &commandpb.RecordMarkerCommandAttributes{
+			Details: map[string]*commonpb.Payloads{"data": {Payloads: []*commonpb.Payload{makeTestPayload(2000)}}},
+		}
+	}
+
+	t.Run("offloaded details are measured by their reference", func(t *testing.T) {
+		driver := newCountingStorageDriver()
+		visitor := newTestOutboundVisitor(t, extstore.ExternalStorage{
+			Drivers:              []extstore.StorageDriver{driver},
+			PayloadSizeThreshold: 10,
+		}, errorLimit)
+
+		msg := newMarker()
+		require.NoError(t, visitProtoPayloads(t.Context(), visitor, msg, 0))
+		require.Equal(t, 1, driver.storeCalls())
+		require.True(t, extstore.IsStorageReference(msg.Details["data"].Payloads[0]))
+	})
+
+	t.Run("details that are not offloaded still fail", func(t *testing.T) {
+		visitor := newTestOutboundVisitor(t, extstore.ExternalStorage{}, errorLimit)
+		var pse payloadSizeError
+		require.ErrorAs(t, visitProtoPayloads(t.Context(), visitor, newMarker(), 0), &pse)
+	})
+}
+
 func TestPayloadLimitsVisitorQueryResultExternalStorage(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

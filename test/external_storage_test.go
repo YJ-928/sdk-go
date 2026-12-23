@@ -432,6 +432,46 @@ func (s *ExternalStorageTestSuite) TestUpdateAndQueryOverErrorLimit() {
 }
 
 // ---------------------------------------------------------------------------
+// TestMarkersOverErrorLimit — side effect and local activity results are recorded as
+// markers; results over the server's error limit are offloaded
+// ---------------------------------------------------------------------------
+
+func extStoreMarkersActivity(context.Context) (string, error) {
+	return extStoreQueryAndUpdateResult, nil
+}
+
+func extStoreMarkersWorkflow(ctx workflow.Context) ([]int, error) {
+	var sideEffect, localActivity string
+	if err := workflow.SideEffect(ctx, func(workflow.Context) any {
+		return extStoreQueryAndUpdateResult
+	}).Get(&sideEffect); err != nil {
+		return nil, err
+	}
+	ctx = workflow.WithLocalActivityOptions(ctx, workflow.LocalActivityOptions{StartToCloseTimeout: 5 * time.Second})
+	if err := workflow.ExecuteLocalActivity(ctx, extStoreMarkersActivity).Get(ctx, &localActivity); err != nil {
+		return nil, err
+	}
+	return []int{len(sideEffect), len(localActivity)}, nil
+}
+
+func (s *ExternalStorageTestSuite) TestMarkersOverErrorLimit() {
+	s.worker.RegisterWorkflow(extStoreMarkersWorkflow)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts("ext-markers-"+uuid.NewString()), extStoreMarkersWorkflow)
+	s.NoError(err)
+	var sizes []int
+	s.NoError(run.Get(ctx, &sizes))
+	s.Equal([]int{len(extStoreQueryAndUpdateResult), len(extStoreQueryAndUpdateResult)}, sizes)
+
+	storeCount, _ := s.driver.getStoreCounts()
+	s.GreaterOrEqual(storeCount, 2, "driver.Store should be called for both markers")
+}
+
+// ---------------------------------------------------------------------------
 // TestMixedSizes — only oversized payloads are stored; small ones are inline
 // ---------------------------------------------------------------------------
 
